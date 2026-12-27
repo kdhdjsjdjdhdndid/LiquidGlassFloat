@@ -36,34 +36,15 @@ jobs:
           set -euo pipefail
           export PATH="$BUILD_TOOLS:$PATH"
 
-          echo "===== 仓库文件结构 ====="
-          find . -maxdepth 3 -not -path '*/.*' | sort
-
-          mkdir -p out
-
-          # 自动找免 Root 源码目录
-          PROJ=""
-          if [ -f "noroot/AndroidManifest.xml" ]; then
-            PROJ="noroot"
-          elif [ -f "AndroidManifest.xml" ] && [ -d "jni" ]; then
-            PROJ="."
-          else
-            for d in */; do
-              if [ -f "${d}AndroidManifest.xml" ] && [ -d "${d}jni" ]; then
-                PROJ="${d%/}"
-                break
-              fi
-            done
-          fi
-
-          if [ -z "$PROJ" ]; then
-            echo "ERROR: 找不到包含 AndroidManifest.xml 和 jni 的项目目录"
+          PROJ="noroot"
+          if [ ! -f "$PROJ/AndroidManifest.xml" ]; then
+            echo "ERROR: noroot/AndroidManifest.xml 不存在"
             exit 1
           fi
 
-          echo "===== 使用源码目录: $PROJ ====="
+          mkdir -p out
 
-          # 兼容 NDK r26：修掉旧版 gnustl / 多架构配置
+          # 修 Application.mk 兼容 NDK r26
           if [ -f "$PROJ/jni/Application.mk" ]; then
             cp "$PROJ/jni/Application.mk" "$PROJ/jni/Application.mk.bak"
             sed -i \
@@ -83,17 +64,16 @@ jobs:
             printf "APP_ABI := arm64-v8a\nAPP_STL := c++_static\n" > "$PROJ/jni/Application.mk"
           fi
 
-          echo "===== 开始 ndk-build ====="
+          echo "===== ndk-build ====="
           (
             cd "$PROJ"
             "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_ABI=arm64-v8a -j4
           )
 
-          echo "===== 生成的 libs ====="
-          find "$PROJ/libs" -type f || true
-
+          echo "===== 检查 so ====="
+          find "$PROJ/libs" -type f
           if ! find "$PROJ/libs" -name "*.so" | grep -q .; then
-            echo "ERROR: 没有生成 .so，可能这不是免 Root 源码或 ndk-build 失败"
+            echo "ERROR: 没有生成 .so"
             exit 1
           fi
 
@@ -102,24 +82,25 @@ jobs:
           mkdir -p "$W/classes" "$W/gen" "$W/stage"
 
           echo "===== aapt2 编译资源 ====="
-          R_ARGS=()
+          RES_ARGS=()
           A_ARGS=()
           if [ -d "$PROJ/res" ]; then
             "$BUILD_TOOLS/aapt2" compile --dir "$PROJ/res" -o "$W/res.zip"
-            R_ARGS+=("-R" "$W/res.zip")
+            RES_ARGS+=("$W/res.zip")
           fi
           if [ -d "$PROJ/assets" ]; then
             A_ARGS+=("-A" "$PROJ/assets")
           fi
 
+          echo "===== aapt2 link（修复：不再使用 -R） ====="
           "$BUILD_TOOLS/aapt2" link \
             -o "$W/base.apk" \
             -I "$ANDROID_JAR" \
             --manifest "$PROJ/AndroidManifest.xml" \
             --java "$W/gen" \
             --min-sdk-version 21 \
-            --target-sdk-version 33 \
-            "${R_ARGS[@]}" \
+            --target-sdk-version 26 \
+            "${RES_ARGS[@]}" \
             "${A_ARGS[@]}"
 
           echo "===== javac 编译 Java ====="
