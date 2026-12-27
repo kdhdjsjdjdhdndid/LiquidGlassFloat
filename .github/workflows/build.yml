@@ -1,4 +1,4 @@
-name: Build APKs
+name: Build Noroot APK
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout v6.8 source
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
           repository: jia812328/LiquidGlassFloat
@@ -23,156 +23,164 @@ jobs:
         run: |
           set -e
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/bin:$ANDROID_HOME/tools/bin:$ANDROID_HOME/platform-tools:$PATH"
-
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
-          echo "$ANDROID_HOME/cmdline-tools/bin" >> $GITHUB_PATH
-          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
-
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;26.3.11579264"
-
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
           echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/34.0.0" >> $GITHUB_ENV
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> $GITHUB_ENV
 
-      - name: Build APKs
+      - name: Build Noroot APK
         run: |
           set -euo pipefail
-          # ★ 关键修复：把 build-tools 加入 PATH，确保 aapt2/zipalign/apksigner 能找到
           export PATH="$BUILD_TOOLS:$PATH"
+
+          echo "===== 仓库文件结构 ====="
+          find . -maxdepth 3 -not -path '*/.*' | sort
 
           mkdir -p out
 
-          build_one() {
-            local PROJ="$1"
-            local MODE="$2"
-            local OUT="$3"
-            local W="/tmp/w_${MODE}"
-
-            echo "===== Building $MODE from $PROJ ====="
-            rm -rf "$W"
-            mkdir -p "$W/classes" "$W/gen" "$W/stage"
-
-            # 1. NDK 编译
-            (cd "$PROJ" && "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_ABI=arm64-v8a -j4)
-
-            # 2. Root 版把可执行文件放进 assets
-            if [ "$MODE" = "root" ]; then
-              mkdir -p "$PROJ/assets"
-              BIN=$(find "$PROJ/libs" -type f -name "imgui-test.sh" | head -n1 || true)
-              if [ -n "$BIN" ]; then
-                cp "$BIN" "$PROJ/assets/imgui-test.sh"
-                chmod +x "$PROJ/assets/imgui-test.sh"
+          # 自动找免 Root 源码目录
+          PROJ=""
+          if [ -f "noroot/AndroidManifest.xml" ]; then
+            PROJ="noroot"
+          elif [ -f "AndroidManifest.xml" ] && [ -d "jni" ]; then
+            PROJ="."
+          else
+            for d in */; do
+              if [ -f "${d}AndroidManifest.xml" ] && [ -d "${d}jni" ]; then
+                PROJ="${d%/}"
+                break
               fi
-            fi
-
-            # 3. 编译资源
-            local R_ARGS=()
-            local A_ARGS=()
-            if [ -d "$PROJ/res" ]; then
-              "$BUILD_TOOLS/aapt2" compile --dir "$PROJ/res" -o "$W/res.zip"
-              R_ARGS+=("-R" "$W/res.zip")
-            fi
-            if [ -d "$PROJ/assets" ]; then
-              A_ARGS+=("-A" "$PROJ/assets")
-            fi
-
-            # 4. 链接资源并生成 R.java
-            "$BUILD_TOOLS/aapt2" link \
-              -o "$W/base.apk" \
-              -I "$ANDROID_JAR" \
-              --manifest "$PROJ/AndroidManifest.xml" \
-              --java "$W/gen" \
-              --min-sdk-version 21 \
-              --target-sdk-version 26 \
-              --version-code 42 \
-              --version-name 6.8 \
-              "${R_ARGS[@]}" \
-              "${A_ARGS[@]}"
-
-            # 5. 编译 Java
-            find "$PROJ" -name "*.java" -not -path "*/build/*" > "$W/src.txt"
-            find "$W/gen" -name "*.java" >> "$W/src.txt"
-            javac -encoding UTF-8 -source 8 -target 8 \
-              -cp "$ANDROID_JAR" \
-              -d "$W/classes" \
-              @"$W/src.txt"
-
-            # 6. 转 DEX
-            find "$W/classes" -name "*.class" > "$W/cls.txt"
-            "$BUILD_TOOLS/d8" \
-              --min-api 21 \
-              --lib "$ANDROID_JAR" \
-              --output "$W" \
-              @"$W/cls.txt"
-
-            # 7. 收集 classes.dex 和 so
-            cp "$W/classes.dex" "$W/stage/classes.dex"
-            if [ -d "$PROJ/libs" ]; then
-              for SO in "$PROJ"/libs/*/*.so; do
-                [ -f "$SO" ] || continue
-                ABI=$(basename "$(dirname "$SO")")
-                mkdir -p "$W/stage/lib/$ABI"
-                cp "$SO" "$W/stage/lib/$ABI/"
-              done
-            fi
-
-            # 8. 塞进 APK，so 不压缩
-            (
-              cd "$W/stage"
-              zip -u "$W/base.apk" classes.dex
-              if [ -d lib ]; then
-                zip -0 -r "$W/base.apk" lib
-              fi
-            )
-
-            # 9. 对齐
-            "$BUILD_TOOLS/zipalign" -f -p 4 "$W/base.apk" "$W/aligned.apk"
-
-            # 10. 签名
-            keytool -genkeypair -v \
-              -keystore "$W/debug.keystore" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
-
-            "$BUILD_TOOLS/apksigner" sign \
-              --ks "$W/debug.keystore" \
-              --ks-pass pass:android \
-              --key-pass pass:android \
-              --out "$OUT" \
-              "$W/aligned.apk"
-
-            "$BUILD_TOOLS/apksigner" verify "$OUT"
-            echo "OK: $OUT"
-          }
-
-          if [ -d noroot ]; then
-            build_one noroot noroot out/LiquidGlass-6.8-noroot.apk
+            done
           fi
 
-          if [ -d root ]; then
-            build_one root root out/LiquidGlass-6.8-root.apk
+          if [ -z "$PROJ" ]; then
+            echo "ERROR: 找不到包含 AndroidManifest.xml 和 jni 的项目目录"
+            exit 1
           fi
 
-          if [ ! -d noroot ] && [ ! -d root ]; then
-            if grep -rq "imgui-test" AndroidManifest.xml jni 2>/dev/null; then
-              build_one . root out/LiquidGlass-6.8-root.apk
+          echo "===== 使用源码目录: $PROJ ====="
+
+          # 兼容 NDK r26：修掉旧版 gnustl / 多架构配置
+          if [ -f "$PROJ/jni/Application.mk" ]; then
+            cp "$PROJ/jni/Application.mk" "$PROJ/jni/Application.mk.bak"
+            sed -i \
+              -e 's/gnustl_static/c++_static/g' \
+              -e 's/gnustl_shared/c++_shared/g' \
+              -e 's/^NDK_TOOLCHAIN_VERSION.*//g' \
+              "$PROJ/jni/Application.mk"
+            if grep -q '^APP_ABI' "$PROJ/jni/Application.mk"; then
+              sed -i 's/^APP_ABI.*/APP_ABI := arm64-v8a/' "$PROJ/jni/Application.mk"
             else
-              build_one . noroot out/LiquidGlass-6.8-noroot.apk
+              echo "APP_ABI := arm64-v8a" >> "$PROJ/jni/Application.mk"
             fi
+            if ! grep -q '^APP_STL' "$PROJ/jni/Application.mk"; then
+              echo "APP_STL := c++_static" >> "$PROJ/jni/Application.mk"
+            fi
+          else
+            printf "APP_ABI := arm64-v8a\nAPP_STL := c++_static\n" > "$PROJ/jni/Application.mk"
           fi
+
+          echo "===== 开始 ndk-build ====="
+          (
+            cd "$PROJ"
+            "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_ABI=arm64-v8a -j4
+          )
+
+          echo "===== 生成的 libs ====="
+          find "$PROJ/libs" -type f || true
+
+          if ! find "$PROJ/libs" -name "*.so" | grep -q .; then
+            echo "ERROR: 没有生成 .so，可能这不是免 Root 源码或 ndk-build 失败"
+            exit 1
+          fi
+
+          W="/tmp/build_noroot"
+          rm -rf "$W"
+          mkdir -p "$W/classes" "$W/gen" "$W/stage"
+
+          echo "===== aapt2 编译资源 ====="
+          R_ARGS=()
+          A_ARGS=()
+          if [ -d "$PROJ/res" ]; then
+            "$BUILD_TOOLS/aapt2" compile --dir "$PROJ/res" -o "$W/res.zip"
+            R_ARGS+=("-R" "$W/res.zip")
+          fi
+          if [ -d "$PROJ/assets" ]; then
+            A_ARGS+=("-A" "$PROJ/assets")
+          fi
+
+          "$BUILD_TOOLS/aapt2" link \
+            -o "$W/base.apk" \
+            -I "$ANDROID_JAR" \
+            --manifest "$PROJ/AndroidManifest.xml" \
+            --java "$W/gen" \
+            --min-sdk-version 21 \
+            --target-sdk-version 33 \
+            "${R_ARGS[@]}" \
+            "${A_ARGS[@]}"
+
+          echo "===== javac 编译 Java ====="
+          SRC_FILES=()
+          while IFS= read -r f; do SRC_FILES+=("$f"); done < <(find "$PROJ/src" "$W/gen" -name "*.java" 2>/dev/null || true)
+
+          if [ ${#SRC_FILES[@]} -eq 0 ]; then
+            echo "ERROR: 没找到 Java 源码"
+            exit 1
+          fi
+
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -cp "$ANDROID_JAR" \
+            -d "$W/classes" \
+            "${SRC_FILES[@]}"
+
+          echo "===== d8 转 dex ====="
+          CLS_FILES=()
+          while IFS= read -r f; do CLS_FILES+=("$f"); done < <(find "$W/classes" -name "*.class")
+
+          "$BUILD_TOOLS/d8" \
+            --min-api 21 \
+            --lib "$ANDROID_JAR" \
+            --output "$W" \
+            "${CLS_FILES[@]}"
+
+          echo "===== 组装 APK ====="
+          cp "$W/classes.dex" "$W/stage/classes.dex"
+          mkdir -p "$W/stage/lib/arm64-v8a"
+          cp "$PROJ"/libs/arm64-v8a/*.so "$W/stage/lib/arm64-v8a/"
+
+          (
+            cd "$W/stage"
+            zip -u "$W/base.apk" classes.dex
+            zip -0 -r "$W/base.apk" lib
+          )
+
+          echo "===== 对齐和签名 ====="
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$W/base.apk" "$W/aligned.apk"
+          keytool -genkeypair -v \
+            -keystore "$W/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$W/debug.keystore" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "out/LiquidGlass-noroot.apk" \
+            "$W/aligned.apk"
+
+          "$BUILD_TOOLS/apksigner" verify "out/LiquidGlass-noroot.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LiquidGlass-6.8-APK
-          path: out/*.apk
+          name: LiquidGlass-noroot-APK
+          path: out/LiquidGlass-noroot.apk
           if-no-files-found: error
